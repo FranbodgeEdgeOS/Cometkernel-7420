@@ -1,0 +1,45 @@
+name: Build Cometkernel-7420
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev python2 python3 cpio zip unzip git wget curl device-tree-compiler gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Inspect and run comet.sh
+        run: |
+          chmod +x comet.sh
+          cat comet.sh
+          ./comet.sh || true
+
+      - name: Fallback manual build for zerolte if needed
+        run: |
+          if [ ! -f arch/arm64/boot/Image ] && [ ! -f arch/arm64/boot/Image.gz ]; then
+            export ARCH=arm64
+            export SUBARCH=arm64
+            export CROSS_COMPILE=aarch64-linux-gnu-
+            ls arch/arm64/configs/
+            make exynos7420-zerolte_defconfig || make zerolte_defconfig || make lineageos_zerolte_defconfig
+            make -j$(nproc)
+          fi
+
+      - name: Upload compiled kernel and products
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cometkernel-7420-build
+          path: |
+            Comet/Product/**
+            arch/arm64/boot/Image*
+            arch/arm64/boot/dts/*.dtb
+          if-no-files-found: warn
