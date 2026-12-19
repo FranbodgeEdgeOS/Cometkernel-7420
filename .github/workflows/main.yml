@@ -1,92 +1,45 @@
-name: Build Cometkernel-7420 Android 17
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [ main ]
-
-jobs:
-  build:
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev python2 python3 cpio zip unzip git wget curl device-tree-compiler gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-
-      - name: Patch kernel for Android 17 (MADV_WIPEONFORK & BPF)
+      - name: Patch kernel for Android 17 (MADV_WIPEONFORK & BPF DEVMAP)
         run: |
           python3 - << 'EOF'
-          import os, re
+          import os
 
-          # 1. Ajouter MADV_WIPEONFORK (18) et MADV_KEEPONFORK (19) dans mman-common.h
-          mman_paths = [
-              "include/uapi/asm-generic/mman-common.h",
-              "arch/arm64/include/uapi/asm/mman.h"
-          ]
-          for p in mman_paths:
+          # 1. MADV_WIPEONFORK
+          for p in ["include/uapi/asm-generic/mman-common.h", "arch/arm64/include/uapi/asm/mman.h"]:
               if os.path.exists(p):
                   txt = open(p).read()
                   if "MADV_WIPEONFORK" not in txt:
-                      txt = txt.replace(
-                          "#define MADV_DONTDUMP",
-                          "#define MADV_WIPEONFORK 18\n#define MADV_KEEPONFORK 19\n#define MADV_DONTDUMP"
-                      )
+                      txt = txt.replace("#define MADV_DONTDUMP", "#define MADV_WIPEONFORK 18\n#define MADV_KEEPONFORK 19\n#define MADV_DONTDUMP")
                       open(p, "w").write(txt)
-                      print("Patched:", p)
 
-          # 2. Autoriser MADV_WIPEONFORK dans mm/madvise.c
           madv = "mm/madvise.c"
           if os.path.exists(madv):
               txt = open(madv).read()
               if "MADV_WIPEONFORK" not in txt:
-                  txt = txt.replace(
-                      "case MADV_DONTDUMP:",
-                      "case MADV_WIPEONFORK:\n\tcase MADV_KEEPONFORK:\n\tcase MADV_DONTDUMP:"
-                  )
-                  # Si madvise_need_mmap_write existe, s'assurer que WIPEONFORK retourne 0 sans erreur
-                  txt = txt.replace(
-                      "case MADV_DONTNEED:\n\t\treturn 0;",
-                      "case MADV_DONTNEED:\n\tcase MADV_WIPEONFORK:\n\tcase MADV_KEEPONFORK:\n\t\treturn 0;"
-                  )
+                  txt = txt.replace("case MADV_DONTDUMP:", "case MADV_WIPEONFORK:\n\tcase MADV_KEEPONFORK:\n\tcase MADV_DONTDUMP:")
+                  txt = txt.replace("case MADV_DONTNEED:\n\t\treturn 0;", "case MADV_DONTNEED:\n\tcase MADV_WIPEONFORK:\n\tcase MADV_KEEPONFORK:\n\t\treturn 0;")
                   open(madv, "w").write(txt)
-                  print("Patched:", madv)
 
-          # 3. Verifier les configs BPF dans defconfig
+          # 2. Ajouter BPF_MAP_TYPE_DEVMAP (14) et SOCKMAP (15) en alias de BPF_MAP_TYPE_ARRAY
+          bpf_h = "include/uapi/linux/bpf.h"
+          if os.path.exists(bpf_h):
+              txt = open(bpf_h).read()
+              if "BPF_MAP_TYPE_DEVMAP" not in txt:
+                  txt = txt.replace("BPF_MAP_TYPE_ARRAY,", "BPF_MAP_TYPE_ARRAY,\n\tBPF_MAP_TYPE_DEVMAP = 14,\n\tBPF_MAP_TYPE_SOCKMAP = 15,")
+                  open(bpf_h, "w").write(txt)
+
+          bpf_sys = "kernel/bpf/syscall.c"
+          if os.path.exists(bpf_sys):
+              txt = open(bpf_sys).read()
+              if "BPF_MAP_TYPE_DEVMAP" not in txt:
+                  txt = txt.replace("if (type >= ARRAY_SIZE(bpf_map_types))", "if (type == 14 || type == 15) type = BPF_MAP_TYPE_ARRAY;\n\tif (type >= ARRAY_SIZE(bpf_map_types))")
+                  open(bpf_sys, "w").write(txt)
+                  print("Patched BPF_MAP_TYPE_DEVMAP in", bpf_sys)
+
+          # 3. Configs BPF
           for root, _, files in os.walk("arch/arm64/configs"):
               for f in files:
                   if "zerolte" in f:
                       cfg_path = os.path.join(root, f)
                       cfg = open(cfg_path).read()
-                      additions = "\nCONFIG_BPF=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NETFILTER_XT_MATCH_BPF=y\n"
-                      open(cfg_path, "w").write(cfg + additions)
-                      print("Updated config:", cfg_path)
+                      open(cfg_path, "w").write(cfg + "\nCONFIG_BPF=y\nCONFIG_BPF_SYSCALL=y\nCONFIG_NETFILTER_XT_MATCH_BPF=y\n")
           EOF
-
-      - name: Run comet.sh
-        run: |
-          chmod +x comet.sh
-          ./comet.sh || true
-
-      - name: Fallback manual build for zerolte if needed
-        run: |
-          if [ ! -f arch/arm64/boot/Image ] && [ ! -f arch/arm64/boot/Image.gz ]; then
-            export ARCH=arm64
-            export SUBARCH=arm64
-            export CROSS_COMPILE=aarch64-linux-gnu-
-            make exynos7420-zerolte_defconfig || make zerolte_defconfig || make lineageos_zerolte_defconfig
-            make -j$(nproc)
-          fi
-
-      - name: Upload compiled kernel and products
-        uses: actions/upload-artifact@v4
-        with:
-          name: Cometkernel-7420-A17-build
-          path: |
-            Comet/Product/**
-            arch/arm64/boot/Image*
-            arch/arm64/boot/dts/*.dtb
-          if-no-files-found: warn
